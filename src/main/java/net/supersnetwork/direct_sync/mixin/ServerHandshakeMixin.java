@@ -2,7 +2,6 @@ package net.supersnetwork.direct_sync.mixin;
 
 import net.minecraft.network.Connection;
 import net.minecraft.network.ConnectionProtocol;
-import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
 import net.minecraft.server.network.ServerHandshakePacketListenerImpl;
 import net.supersnetwork.direct_sync.DirectSyncMod;
@@ -13,7 +12,6 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import java.io.IOException;
 
 @Mixin(ServerHandshakePacketListenerImpl.class)
 public abstract class ServerHandshakeMixin {
@@ -25,15 +23,7 @@ public abstract class ServerHandshakeMixin {
                 || !packet.getHostName().startsWith(DirectSyncStatusListener.PREFIX)) return;
         String request = packet.getHostName().substring(DirectSyncStatusListener.PREFIX.length());
         connection.setProtocol(ConnectionProtocol.STATUS);
-        if (request.startsWith("upload:")) {
-            try {
-                connection.setListener(DirectSyncMod.openUpload(connection, request.substring(7)));
-            } catch (IOException e) {
-                connection.disconnect(Component.literal("Invalid Direct Sync upload offer"));
-            }
-        } else {
-            connection.setListener(DirectSyncMod.openStatusTransfer(connection, request));
-        }
+        connection.setListener(DirectSyncMod.openStatusTransfer(connection, request));
         ci.cancel();
     }
 }

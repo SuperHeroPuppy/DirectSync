@@ -6,12 +6,9 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Base64;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -27,7 +24,7 @@ final class MinecraftStatusSync {
 
     static List<SyncProtocol.ModFile> fetchManifest(String host, int port) throws IOException {
         byte[] bytes = fetchResource(host, port, "manifest", SyncProtocol.MAX_MANIFEST_BYTES);
-        return SyncProtocol.parseManifest(new String(bytes, StandardCharsets.UTF_8));
+        return SyncProtocol.parseServerManifest(new String(bytes, StandardCharsets.UTF_8));
     }
 
     static byte[] fetchResource(String host, int port, String resource, long limit) throws IOException {
@@ -43,52 +40,6 @@ final class MinecraftStatusSync {
     static void download(String host, int port, SyncProtocol.ModFile entry, OutputStream out,
                          java.util.function.LongConsumer progress) throws IOException {
         transfer(host, port, "jar:" + entry.name(), entry.size(), out, progress);
-    }
-
-    static void uploadNewer(String host, int port, Path jar, ModMetadata.Info info) throws IOException {
-        long size = Files.size(jar);
-        if (size < 1 || size > SyncProtocol.MAX_JAR_BYTES) throw new IOException("Client JAR is too large");
-        String hash = SyncProtocol.sha256(jar);
-        String version = Base64.getUrlEncoder().withoutPadding().encodeToString(
-                info.version().getBytes(StandardCharsets.UTF_8));
-        String request = "offer:" + info.modId() + ":" + version + ":" + size + ":" + hash;
-        String offer = new String(fetchResource(host, port, request, 128), StandardCharsets.UTF_8);
-        if (!offer.startsWith("directsync-offer/1|")) throw new IOException("Server did not request the newer client JAR");
-        String token = offer.substring("directsync-offer/1|".length());
-        if (!token.matches("[A-Za-z0-9_-]{32}")) throw new IOException("Server rejected the newer client JAR");
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(host, port), 5000);
-            socket.setSoTimeout(30000);
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-            DataOutputStream wire = new DataOutputStream(socket.getOutputStream());
-            ByteArrayOutputStream handshake = new ByteArrayOutputStream();
-            DataOutputStream packet = new DataOutputStream(handshake);
-            writeVarInt(packet, 0);
-            writeVarInt(packet, MINECRAFT_PROTOCOL);
-            writeUtf(packet, DirectSyncStatusListener.PREFIX + "upload:" + token);
-            packet.writeShort(port);
-            writeVarInt(packet, 1);
-            send(wire, handshake.toByteArray());
-            try (InputStream jarIn = Files.newInputStream(jar)) {
-                byte[] buffer = new byte[DirectSyncUploadPacket.MAX_CHUNK];
-                long written = 0;
-                int count;
-                while ((count = jarIn.read(buffer)) >= 0) {
-                    if (count == 0) continue;
-                    ByteArrayOutputStream chunk = new ByteArrayOutputStream(count + 2);
-                    DataOutputStream body = new DataOutputStream(chunk);
-                    writeVarInt(body, 2);
-                    body.write(buffer, 0, count);
-                    send(wire, chunk.toByteArray());
-                    written += count;
-                    if (written > size) throw new IOException("Client JAR changed during upload");
-                }
-                if (written != size) throw new IOException("Client JAR changed during upload");
-            }
-            if (!"directsync-upload/1|quarantined".equals(response(in))) {
-                throw new IOException("Server rejected the client JAR");
-            }
-        }
     }
 
     private static void transfer(String host, int port, String resource, long limit, OutputStream out,

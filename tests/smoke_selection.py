@@ -6,26 +6,28 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PORT = 25702
 FIXTURES = {
-    "Impaled 1.20.1.jar": ("impaled", "*"),
-    "tooltipfix-1.1.1-1.20.jar": ("tooltipfix", "client"),
-    "satin-1.14.0.jar": ("satin", "client"),
+    "Example Shared 1.20.1.jar": ("example-shared", "*"),
+    "client-feature-one.jar": ("client-feature-one", "client"),
+    "client-feature-two.jar": ("client-feature-two", "client"),
     "Mod (extra) [1]+fabric.jar": ("extraname", "*"),
     "server-only.jar": ("serveronly", "server"),
     "excluded.jar": ("excluded", "*"),
     "client/clientfolder.jar": ("clientfolder", "client"),
+    "client/renamed-updater.jar": ("directsync", "*"),
     "server/serverfolder.jar": ("serverfolder", "server"),
     "Blacklist/blacklisted.jar": ("blacklisted", "*"),
 }
 EXPECTED = {
-    "Impaled 1.20.1.jar": "impaled",
-    "tooltipfix-1.1.1-1.20.jar": "tooltipfix",
-    "satin-1.14.0.jar": "satin",
+    "Example Shared 1.20.1.jar": "example-shared",
+    "client-feature-one.jar": "client-feature-one",
+    "client-feature-two.jar": "client-feature-two",
     "Mod (extra) [1]+fabric.jar": "extraname",
     "clientfolder.jar": "clientfolder",
 }
@@ -61,9 +63,16 @@ def verify():
     assert lines[0] == "directsync/2"
     manifest = {fields[0]: fields for line in lines[1:] if line for fields in [line.split("\t")]}
     assert {name: fields[1] for name, fields in manifest.items()} == EXPECTED, manifest
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{PORT + 1}/mods/renamed-updater.jar", timeout=10)
+        raise AssertionError("Server distributed Direct Sync")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404
     java = shutil.which("java")
     assert java, "Java is required"
-    jar = ROOT / "build/libs/direct-sync-1.0.0.jar"
+    version = next(line.split("=", 1)[1] for line in (ROOT / "gradle.properties").read_text().splitlines()
+                   if line.startswith("mod_version="))
+    jar = ROOT / f"build/libs/direct-sync-{version}.jar"
     assert jar.is_file(), "Build the mod first"
     for command, port in (("sync-minecraft", PORT), ("sync", PORT + 1)):
         with tempfile.TemporaryDirectory(prefix="directsync-selection-") as temporary:

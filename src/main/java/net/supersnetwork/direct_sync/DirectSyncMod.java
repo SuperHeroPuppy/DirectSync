@@ -23,6 +23,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -45,7 +46,8 @@ public final class DirectSyncMod implements ModInitializer {
     private volatile List<SyncProtocol.ModFile> sharedFiles = List.of();
     private volatile Map<String, Path> servedPaths = Map.of();
     private volatile Map<String, ModMetadata.Info> servedInfo = Map.of();
-    private volatile QuarantineUploads quarantine;
+    private volatile String publicSources = PublicSources.serialize(List.of(), Map.of());
+    private volatile ConfigSync.Catalog configFiles = ConfigSync.Catalog.empty();
     private volatile Set<String> blacklistedIds = Set.of();
     private volatile int syncPort = 25566;
     private volatile boolean ready;
@@ -66,6 +68,9 @@ public final class DirectSyncMod implements ModInitializer {
                 buf.writeVarInt(syncPort);
                 buf.writeVarInt(blacklistedIds.size());
                 for (String id : blacklistedIds.stream().sorted().toList()) buf.writeUtf(id, 128);
+                buf.writeUtf(publicSources, PublicSources.MAX_BYTES);
+                buf.writeUtf(displayMetadata(), ModMetadata.MAX_METADATA_BYTES);
+                buf.writeUtf(ConfigSync.manifest(configFiles.entries()), ConfigSync.MAX_MANIFEST);
                 sender.sendPacket(LOGIN_CHANNEL, buf);
             });
             ServerLoginNetworking.registerGlobalReceiver(LOGIN_CHANNEL, (server, handler, understood, buf, synchronizer, sender) -> {
@@ -106,15 +111,24 @@ public final class DirectSyncMod implements ModInitializer {
         }
         if ("metadata".equals(request)) {
             return new DirectSyncStatusListener(connection,
-                    ModMetadata.serialize(mod.servedInfo.values().stream()
-                            .sorted(Comparator.comparing(ModMetadata.Info::fileName)).toList())
-                            .getBytes(StandardCharsets.UTF_8));
+                    mod.displayMetadata().getBytes(StandardCharsets.UTF_8));
         }
-        if (request.startsWith("offer:")) {
-            return new DirectSyncStatusListener(connection,
-                    (mod.quarantine == null ? "directsync-offer/1|rejected"
-                            : mod.quarantine.offer(connection, request))
-                            .getBytes(StandardCharsets.UTF_8));
+        if ("sources".equals(request)) {
+            return new DirectSyncStatusListener(connection, mod.publicSources.getBytes(StandardCharsets.UTF_8));
+        }
+        if ("config-manifest".equals(request)) {
+            return new DirectSyncStatusListener(connection, ConfigSync.manifest(mod.configFiles.entries()).getBytes(StandardCharsets.UTF_8));
+        }
+        if (request.startsWith("config:")) {
+            String name = request.substring(7);
+            ConfigSync.Catalog catalog = mod.configFiles;
+            Path path = catalog.paths().get(name);
+            for (ConfigSync.Entry entry : catalog.entries()) {
+                if (!entry.path().equals(name) || path == null) continue;
+                try {
+                    return new DirectSyncStatusListener(connection, ConfigSync.readSharedFile(path, entry));
+                } catch (IOException e) { LOGGER.warn("Allowlisted config unavailable: {}", name); }
+            }
         }
         if (request.startsWith("icon:")) {
             String name = request.substring(5);
@@ -146,10 +160,9 @@ public final class DirectSyncMod implements ModInitializer {
         return new DirectSyncStatusListener(connection, "Direct Sync resource unavailable".getBytes(StandardCharsets.UTF_8));
     }
 
-    public static DirectSyncUploadListener openUpload(Connection connection, String token) throws IOException {
-        DirectSyncMod mod = instance;
-        if (mod == null || !mod.ready || mod.quarantine == null) throw new IOException("Uploads unavailable");
-        return mod.quarantine.open(connection, token);
+    private String displayMetadata() {
+        return ModMetadata.serialize(servedInfo.values().stream()
+                .sorted(Comparator.comparing(ModMetadata.Info::fileName)).toList());
     }
 
     private void start(MinecraftServer server) {
@@ -163,8 +176,9 @@ public final class DirectSyncMod implements ModInitializer {
                 config.setProperty("bind", "0.0.0.0");
                 config.setProperty("port", "auto");
                 config.setProperty("selection", "auto");
+                config.setProperty("public-downloads", "true");
                 try (var out = Files.newOutputStream(configPath)) {
-                    config.store(out, "Direct Sync HTTP service");
+                    config.store(out, "Direct Sync server configuration\nPublic downloads are resolved using Modrinth.");
                 }
             } else {
                 try (var in = Files.newInputStream(configPath)) {
@@ -179,6 +193,14 @@ public final class DirectSyncMod implements ModInitializer {
                     }
                     LOGGER.info("Migrated legacy sync port 25566 to auto for Minecraft port {}", server.getPort());
                 }
+            }
+            StringBuilder missingPublicOptions = new StringBuilder();
+            if (!config.containsKey("public-downloads")) {
+                config.setProperty("public-downloads", "true");
+                missingPublicOptions.append("\n# Enable exact public downloads from Modrinth.\npublic-downloads=true\n");
+            }
+            if (!missingPublicOptions.isEmpty()) {
+                Files.writeString(configPath, missingPublicOptions.toString(), StandardCharsets.ISO_8859_1, StandardOpenOption.APPEND);
             }
 
             Path allowlist = configDir.resolve("directsync-server-mods.txt");
@@ -236,6 +258,22 @@ public final class DirectSyncMod implements ModInitializer {
                 }
             }
             Set<String> blacklist = loadBlacklist(modsDir.resolve("Blacklist"));
+            try { configFiles = ConfigSync.scan(configDir); }
+            catch (IOException e) {
+                LOGGER.error("Configuration sync is disabled. Check directsync-config-files.txt.", e);
+                configFiles = ConfigSync.Catalog.empty();
+            }
+            LOGGER.info("Sharing {} explicitly allowlisted configuration file(s)", configFiles.entries().size());
+            List<SyncProtocol.ModFile> manifest = files.values().stream()
+                    .sorted(Comparator.comparing(SyncProtocol.ModFile::name)).toList();
+            Map<String, PublicSources.Source> sources = Map.of();
+            if (Boolean.parseBoolean(config.getProperty("public-downloads", "true"))) {
+                LOGGER.info("Looking up exact public downloads for {} mods", manifest.size());
+                sources = PublicModLookup.resolve(manifest, paths);
+            }
+            publicSources = PublicSources.serialize(manifest, sources);
+            LOGGER.info("Found {} exact public downloads; {} mods require manual server transfer",
+                    sources.size(), manifest.size() - sources.size());
             String configuredPort = config.getProperty("port", "auto");
             int port = "auto".equalsIgnoreCase(configuredPort)
                     ? server.getPort() + 1 : Integer.parseInt(configuredPort);
@@ -255,10 +293,9 @@ public final class DirectSyncMod implements ModInitializer {
                 LOGGER.warn("HTTP sync on {}:{} is unavailable; Minecraft-port sync remains available: {}",
                         bind, port, e.toString());
             }
-            sharedFiles = files.values().stream().sorted(Comparator.comparing(SyncProtocol.ModFile::name)).toList();
+            sharedFiles = manifest;
             servedPaths = Map.copyOf(paths);
             servedInfo = Map.copyOf(info);
-            quarantine = new QuarantineUploads(modsDir, servedInfo);
             blacklistedIds = blacklist;
             syncPort = port;
             ready = true;
@@ -283,9 +320,8 @@ public final class DirectSyncMod implements ModInitializer {
                 long size = Files.size(path);
                 if (size > SyncProtocol.MAX_JAR_BYTES) throw new IOException("Client-only JAR is too large: " + name);
                 String id = SyncProtocol.readModId(path);
-                if ("directsync".equals(id) || "fabric-api".equals(id)) {
-                    throw new IOException("Install Direct Sync and Fabric API directly in client mods/: " + name);
-                }
+                if (SyncProtocol.SELF_MOD_ID.equals(id)) continue;
+                if ("fabric-api".equals(id)) throw new IOException("Install Fabric API directly in client mods/: " + name);
                 files.put(name, new SyncProtocol.ModFile(name, id, size, SyncProtocol.sha256(path)));
             }
         }
@@ -359,6 +395,7 @@ public final class DirectSyncMod implements ModInitializer {
             long size = Files.size(path);
             if (size > SyncProtocol.MAX_JAR_BYTES) throw new IOException("JAR too large: " + name);
             String modId = SyncProtocol.readModId(path);
+            if (SyncProtocol.SELF_MOD_ID.equals(modId)) continue;
             if (!ids.add(modId)) throw new IOException("Duplicate shared mod ID: " + modId);
             total += size;
             if (files.size() >= SyncProtocol.MAX_MODS || total > SyncProtocol.MAX_TOTAL_BYTES) {
@@ -389,7 +426,7 @@ public final class DirectSyncMod implements ModInitializer {
                 String id = metadata.get("id").getAsString();
                 String environment = metadata.has("environment")
                         ? metadata.get("environment").getAsString() : "*";
-                if (id.equals("fabric-api") || environment.equals("server")) return false;
+                if (id.equals(SyncProtocol.SELF_MOD_ID) || id.equals("fabric-api") || environment.equals("server")) return false;
                 if (environment.equals("client")) {
                     LOGGER.info("Including client-only mod from server mods/: {}", path.getFileName());
                 }
@@ -420,6 +457,33 @@ public final class DirectSyncMod implements ModInitializer {
                 sorted.sort(Comparator.comparing(SyncProtocol.ModFile::name));
                 exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
                 respond(exchange, 200, SyncProtocol.manifest(sorted).getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if ("/sources".equals(path)) {
+                exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+                respond(exchange, 200, publicSources.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if ("/config-manifest".equals(path)) {
+                respond(exchange, 200, ConfigSync.manifest(configFiles.entries()).getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (path.startsWith("/config/")) {
+                String name = path.substring("/config/".length());
+                ConfigSync.Catalog catalog = configFiles;
+                Path file = catalog.paths().get(name);
+                for (ConfigSync.Entry entry : catalog.entries()) {
+                    if (!entry.path().equals(name) || file == null) continue;
+                    byte[] content;
+                    try { content = ConfigSync.readSharedFile(file, entry); }
+                    catch (IOException e) {
+                        respond(exchange, 409, new byte[0]);
+                        return;
+                    }
+                    respond(exchange, 200, content);
+                    return;
+                }
+                respond(exchange, 404, new byte[0]);
                 return;
             }
             if (path.startsWith("/mods/")) {
@@ -457,7 +521,8 @@ public final class DirectSyncMod implements ModInitializer {
         sharedFiles = List.of();
         servedPaths = Map.of();
         servedInfo = Map.of();
-        quarantine = null;
+        publicSources = PublicSources.serialize(List.of(), Map.of());
+        configFiles = ConfigSync.Catalog.empty();
         blacklistedIds = Set.of();
         if (httpServer != null) {
             httpServer.stop(0);

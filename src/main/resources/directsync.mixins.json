@@ -2,7 +2,7 @@
   "required": true,
   "package": "net.supersnetwork.direct_sync.mixin",
   "compatibilityLevel": "JAVA_17",
-  "mixins": ["ServerHandshakeMixin", "StatusUploadPacketMixin"],
-  "client": ["client.ConnectScreenMixin"],
+  "mixins": ["ServerHandshakeMixin"],
+  "client": ["client.ConnectScreenMixin", "client.ClientHandshakeAccessor", "client.ClientHandshakeMixin", "client.JoinMultiplayerScreenMixin"],
   "injectors": { "defaultRequire": 1 }
 }

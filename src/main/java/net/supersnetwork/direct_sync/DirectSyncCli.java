@@ -45,6 +45,7 @@ public final class DirectSyncCli {
 
     private static void sync(Options options) throws Exception {
         stage(options.server, options.port, options.gameDir);
+        stageConfigs(options, false);
         System.out.println("After Minecraft is closed, run the apply command before the next launch.");
         System.out.println("Downloaded JARs will be installed in the normal mods/ folder.");
     }
@@ -52,8 +53,24 @@ public final class DirectSyncCli {
     private static void syncMinecraft(Options options) throws Exception {
         List<SyncProtocol.ModFile> manifest = MinecraftStatusSync.fetchManifest(options.server, options.port);
         stageMinecraft(options.server, options.port, options.gameDir, manifest);
+        stageConfigs(options, true);
         System.out.println("After Minecraft is closed, run the apply command before the next launch.");
         System.out.println("Downloaded JARs will be installed in the normal mods/ folder.");
+    }
+
+    private static void stageConfigs(Options options, boolean minecraft) throws Exception {
+        Path config = options.gameDir.resolve("config");
+        if (ClientSettings.load(config).rejectServerConfigs()) { ConfigSync.discard(options.gameDir); return; }
+        List<ConfigSync.Entry> entries;
+        try {
+            entries = minecraft ? ConfigSync.parse(new String(MinecraftStatusSync.fetchResource(options.server, options.port,
+                    "config-manifest", ConfigSync.MAX_MANIFEST), StandardCharsets.UTF_8)) : fetchConfigManifest(options.server, options.port);
+        } catch (Exception e) { ConfigSync.discard(options.gameDir); return; } // Older servers have no config manifest.
+        if (ConfigSync.stage(options.gameDir, config, entries, entry -> minecraft
+                ? MinecraftStatusSync.fetchResource(options.server, options.port, "config:" + entry.path(), entry.size())
+                : fetchConfig(options.server, options.port, entry))) {
+            System.out.println("Staged server configuration updates.");
+        }
     }
 
     static void stage(String server, int port, Path gameDir) throws Exception {
@@ -73,7 +90,26 @@ public final class DirectSyncCli {
         String path = minecraftPort > 0 ? "manifest?mcPort=" + minecraftPort : "manifest";
         String manifestText = new String(readResponse(http, base.resolve(path),
                 SyncProtocol.MAX_MANIFEST_BYTES), StandardCharsets.UTF_8);
-        return SyncProtocol.parseManifest(manifestText);
+        return SyncProtocol.parseServerManifest(manifestText);
+    }
+
+    static Map<String, PublicSources.Source> fetchPublicSources(String server, int port,
+                                                               List<SyncProtocol.ModFile> manifest) throws Exception {
+        URI uri = new URI("http", null, server, port, "/sources", null, null);
+        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        return PublicSources.parse(new String(readResponse(http, uri, PublicSources.MAX_BYTES), StandardCharsets.UTF_8), manifest);
+    }
+
+    static List<ConfigSync.Entry> fetchConfigManifest(String server, int port) throws Exception {
+        URI uri = new URI("http", null, server, port, "/config-manifest", null, null);
+        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        return ConfigSync.parse(new String(readResponse(http, uri, ConfigSync.MAX_MANIFEST), StandardCharsets.UTF_8));
+    }
+
+    static byte[] fetchConfig(String server, int port, ConfigSync.Entry entry) throws Exception {
+        URI uri = new URI("http", null, server, port, "/config/" + entry.path(), null, null);
+        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        return readResponse(http, uri, (int) entry.size());
     }
 
     static void stage(String server, int port, Path gameDir, List<SyncProtocol.ModFile> manifest) throws Exception {
@@ -115,39 +151,118 @@ public final class DirectSyncCli {
 
     private static void stage(Path gameDir, List<SyncProtocol.ModFile> manifest, Downloader downloader,
                               Progress progress) throws Exception {
-        Path mods = gameDir.resolve("mods");
-        Path staging = mods.resolve(".directsync-staging");
-        Files.createDirectories(mods);
-        Files.createDirectories(staging);
-
-        Map<String, Path> rootMods = SyncProtocol.rootMods(mods);
+        Staging staging = new Staging(gameDir);
+        ClientSettings settings = ClientSettings.load(gameDir.resolve("config"));
         int downloads = 0;
         for (SyncProtocol.ModFile entry : manifest) {
-            if (progress != null) progress.onUpdate(entry, 0, "Checking");
-            Path root = rootMods.get(entry.modId());
-            if (root != null && SyncProtocol.matches(root, entry)) {
-                if (progress != null) progress.onUpdate(entry, entry.size(), "Current");
-                continue;
+            if (settings.blocked(entry.modId()) && !staging.installed(entry)) {
+                throw new IOException("Update blocked by client settings: " + entry.modId());
             }
-            Path staged = staging.resolve(entry.name());
-            if (Files.isSymbolicLink(staged)) throw new IOException("Symlink in staging directory: " + entry.name());
-            if (!SyncProtocol.matches(staged, entry)) {
-                downloader.download(entry, staged, bytes -> {
-                    if (progress != null) progress.onUpdate(entry, bytes, "Downloading");
-                });
-                downloads++;
-                System.out.println("Staged " + entry.name());
-            }
-            if (progress != null) progress.onUpdate(entry, entry.size(), "Staged");
+            if (staging.download(entry, downloader, progress, "Downloading")) downloads++;
         }
-        Path pending = staging.resolve("manifest.txt");
-        Path temp = staging.resolve("manifest.txt.tmp");
-        Files.writeString(temp, SyncProtocol.manifest(manifest), StandardCharsets.UTF_8);
-        replace(temp, pending);
+        staging.finish(manifest);
         System.out.println("Staged " + downloads + " JAR(s); " + manifest.size() + " required mod(s) in the server manifest.");
     }
 
+    /** Allows individual verified files to be staged before the complete pack is ready to apply. */
+    static final class Staging {
+        private final Path staging;
+        private final Map<String, Path> rootMods;
+        private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+
+        Staging(Path gameDir) throws IOException {
+            Path mods = gameDir.resolve("mods");
+            staging = mods.resolve(".directsync-staging");
+            Files.createDirectories(staging);
+            rootMods = SyncProtocol.rootMods(mods);
+        }
+
+        boolean ready(SyncProtocol.ModFile entry) throws IOException {
+            if (installed(entry)) return true;
+            Path staged = staging.resolve(entry.name());
+            if (Files.isSymbolicLink(staged)) throw new IOException("Symlink in staging directory: " + entry.name());
+            return SyncProtocol.matches(staged, entry);
+        }
+
+        boolean installed(SyncProtocol.ModFile entry) throws IOException {
+            Path root = rootMods.get(entry.modId());
+            return root != null && SyncProtocol.matches(root, entry);
+        }
+
+        boolean downloadPublic(SyncProtocol.ModFile entry, PublicSources.Source source, Progress progress) throws Exception {
+            return download(entry, (mod, destination, bytes) ->
+                    DirectSyncCli.download(http, source.url(), mod, destination, bytes, source.provider()),
+                    progress, "Downloading from " + source.provider().displayName);
+        }
+
+        boolean downloadServer(SyncProtocol.ModFile entry, String host, int minecraftPort, int httpPort,
+                               boolean useMinecraft, Progress progress) throws Exception {
+            if (useMinecraft) {
+                try {
+                    return download(entry, (mod, destination, bytes) ->
+                            downloadMinecraft(host, minecraftPort, mod, destination, bytes), progress, "Downloading from server");
+                } catch (Exception failure) {
+                    if (httpPort < 1) throw failure;
+                    try {
+                        return downloadHttp(entry, host, httpPort, progress);
+                    } catch (Exception httpFailure) {
+                        httpFailure.addSuppressed(failure);
+                        throw httpFailure;
+                    }
+                }
+            }
+            return downloadHttp(entry, host, httpPort, progress);
+        }
+
+        private boolean downloadHttp(SyncProtocol.ModFile entry, String host, int port, Progress progress) throws Exception {
+            URI uri = new URI("http", null, host, port, "/mods/" + entry.name(), null, null);
+            return download(entry, (mod, destination, bytes) ->
+                    DirectSyncCli.download(http, uri, mod, destination, bytes), progress, "Downloading from server");
+        }
+
+        private boolean download(SyncProtocol.ModFile entry, Downloader downloader, Progress progress,
+                                 String phase) throws Exception {
+            if (SyncProtocol.SELF_MOD_ID.equals(entry.modId())) throw new IOException("Direct Sync updates must come from its official project");
+            if (progress != null) progress.onUpdate(entry, 0, "Checking");
+            if (ready(entry)) {
+                if (progress != null) progress.onUpdate(entry, entry.size(), "Current");
+                return false;
+            }
+            downloader.download(entry, staging.resolve(entry.name()), bytes -> {
+                if (progress != null) progress.onUpdate(entry, bytes, phase);
+            });
+            if (progress != null) progress.onUpdate(entry, entry.size(), "Staged");
+            System.out.println("Staged " + entry.name());
+            return true;
+        }
+
+        void finish(List<SyncProtocol.ModFile> manifest) throws IOException {
+            for (SyncProtocol.ModFile entry : manifest) {
+                if (SyncProtocol.SELF_MOD_ID.equals(entry.modId())) throw new IOException("Server manifest contains Direct Sync");
+                if (!ready(entry)) throw new IOException("Required JAR is still missing: " + entry.name());
+            }
+            Path pending = staging.resolve("manifest.txt");
+            Path temp = staging.resolve("manifest.txt.tmp");
+            Files.writeString(temp, SyncProtocol.manifest(manifest), StandardCharsets.UTF_8);
+            replace(temp, pending);
+        }
+    }
+
     private static void apply(Options options) throws IOException {
+        Path pending = options.gameDir.resolve("mods/.directsync-staging/manifest.txt");
+        ClientSettings settings = ClientSettings.load(options.gameDir.resolve("config"));
+        boolean packUpdate = Files.isRegularFile(pending);
+        boolean officialUpdate = OfficialSelfUpdate.pending(options.gameDir);
+        boolean configs = ConfigSync.pending(options.gameDir);
+        boolean removals = PendingRemovals.pending(options.gameDir);
+        if (!packUpdate && !officialUpdate && !configs && !removals) throw new IOException("No staged update; run sync first");
+        if (packUpdate) applyPack(options, settings);
+        if (configs) ConfigSync.apply(options.gameDir, settings);
+        if (removals) PendingRemovals.apply(options.gameDir);
+        if (officialUpdate) OfficialSelfUpdate.apply(options.gameDir, settings);
+    }
+
+    private static void applyPack(Options options, ClientSettings settings) throws IOException {
         Path mods = options.gameDir.resolve("mods");
         Path legacy = mods.resolve("directsync");
         Path staging = mods.resolve(".directsync-staging");
@@ -158,7 +273,7 @@ public final class DirectSyncCli {
         if (text.getBytes(StandardCharsets.UTF_8).length > SyncProtocol.MAX_MANIFEST_BYTES) {
             throw new IOException("Staged manifest is too large");
         }
-        List<SyncProtocol.ModFile> manifest = SyncProtocol.parseManifest(text);
+        List<SyncProtocol.ModFile> manifest = SyncProtocol.parseServerManifest(text);
         Files.createDirectories(mods);
         Map<String, Path> rootMods = SyncProtocol.rootMods(mods);
         Map<String, SyncProtocol.ModFile> desired = new HashMap<>();
@@ -167,6 +282,9 @@ public final class DirectSyncCli {
             if (Files.isSymbolicLink(staging.resolve(entry.name())))
                 throw new IOException("Symlink in staging directory: " + entry.name());
             Path root = rootMods.get(entry.modId());
+            if (settings.blocked(entry.modId()) && (root == null || !SyncProtocol.matches(root, entry))) {
+                throw new IOException("Update blocked by client settings: " + entry.modId());
+            }
             Path target = mods.resolve(entry.name());
             if (Files.exists(target) && !target.equals(root) && !SyncProtocol.matches(target, entry)) {
                 throw new IOException("A different mod already uses the required filename: " + entry.name());
@@ -176,7 +294,7 @@ public final class DirectSyncCli {
                 if (!SyncProtocol.matches(staged, entry)) {
                     throw new IOException("Missing or damaged staged JAR: " + entry.name());
                 }
-                SyncProtocol.requireFabricJar(staged);
+                SyncProtocol.requireModId(staged, entry);
             }
         }
 
@@ -189,6 +307,7 @@ public final class DirectSyncCli {
             List<SyncProtocol.ModFile> old = SyncProtocol.parseManifest(Files.readString(installedManifest));
             for (SyncProtocol.ModFile entry : old) {
                 Path root = rootMods.get(entry.modId());
+                if (SyncProtocol.SELF_MOD_ID.equals(entry.modId()) || settings.blocked(entry.modId())) continue;
                 if (!desired.containsKey(entry.modId()) && root != null && SyncProtocol.matches(root, entry)) {
                     oldJars.add(root);
                 }
@@ -231,7 +350,7 @@ public final class DirectSyncCli {
                 movedNew.add(target);
             }
             Path manifestTemp = installedManifest.resolveSibling(installedManifest.getFileName() + ".tmp");
-            Files.writeString(manifestTemp, text, StandardCharsets.UTF_8);
+            Files.writeString(manifestTemp, SyncProtocol.manifest(manifest), StandardCharsets.UTF_8);
             replace(manifestTemp, installedManifest);
             Files.delete(pending);
         } catch (IOException e) {
@@ -311,8 +430,23 @@ public final class DirectSyncCli {
 
     private static void download(HttpClient http, URI uri, SyncProtocol.ModFile entry, Path destination,
                                  java.util.function.LongConsumer progress) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3)).GET().build();
-        HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        download(http, uri, entry, destination, progress, null);
+    }
+
+    private static void download(HttpClient http, URI uri, SyncProtocol.ModFile entry, Path destination,
+                                 java.util.function.LongConsumer progress, PublicSources.Provider provider) throws Exception {
+        HttpResponse<InputStream> response = null;
+        for (int redirects = 0; redirects <= 3; redirects++) {
+            if (provider != null && !provider.accepts(uri)) throw new IOException("Public download redirected outside " + provider.displayName);
+            HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3))
+                    .header("User-Agent", "SuperHeroPuppy/DirectSync").GET().build();
+            response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            int code = response.statusCode();
+            if (provider == null || (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)) break;
+            response.body().close();
+            uri = uri.resolve(response.headers().firstValue("Location").orElseThrow(() -> new IOException("Missing download redirect")));
+            if (redirects == 3) throw new IOException("Too many public download redirects");
+        }
         if (response.statusCode() != 200) {
             response.body().close();
             throw new IOException("HTTP " + response.statusCode() + " for " + entry.name());
@@ -334,7 +468,7 @@ public final class DirectSyncCli {
         }
         try {
             if (!SyncProtocol.matches(temp, entry)) throw new IOException("SHA-256 mismatch: " + entry.name());
-            SyncProtocol.requireFabricJar(temp);
+            SyncProtocol.requireModId(temp, entry);
             replace(temp, destination);
         } finally {
             Files.deleteIfExists(temp);
@@ -349,7 +483,7 @@ public final class DirectSyncCli {
                 MinecraftStatusSync.download(server, port, entry, out, progress);
             }
             if (!SyncProtocol.matches(temp, entry)) throw new IOException("SHA-256 mismatch: " + entry.name());
-            SyncProtocol.requireFabricJar(temp);
+            SyncProtocol.requireModId(temp, entry);
             replace(temp, destination);
         } finally {
             Files.deleteIfExists(temp);

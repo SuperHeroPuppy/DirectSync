@@ -14,12 +14,11 @@ import java.util.Set;
 import java.util.HashSet;
 import java.util.jar.JarFile;
 import java.nio.charset.StandardCharsets;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.Map;
 import java.util.HashMap;
 
 final class SyncProtocol {
+    static final String SELF_MOD_ID = "directsync";
     static final String HEADER = "directsync/2";
     static final int MAX_MODS = 256;
     static final long MAX_JAR_BYTES = 128L * 1024 * 1024;
@@ -28,11 +27,9 @@ final class SyncProtocol {
 
     private SyncProtocol() {}
 
-    private static final Pattern MOD_ID = Pattern.compile("\"id\"\\s*:\\s*\"([a-z][a-z0-9_-]{1,63})\"");
-
     record ModFile(String name, String modId, long size, String sha256) {
         ModFile {
-            if (!validName(name) || !modId.matches("[a-z][a-z0-9_-]{1,63}")
+            if (!validName(name) || !validModId(modId)
                     || size < 0 || size > MAX_JAR_BYTES || !sha256.matches("[0-9a-f]{64}")) {
                 throw new IllegalArgumentException("Invalid mod manifest entry: " + name);
             }
@@ -47,6 +44,8 @@ final class SyncProtocol {
         return name != null && name.length() <= 128
                 && name.matches("[A-Za-z0-9][A-Za-z0-9 ._+()\\[\\]-]*\\.jar");
     }
+
+    static boolean validModId(String id) { return id != null && id.matches("[a-z][a-z0-9_-]{1,63}"); }
 
     static List<ModFile> parseManifest(String manifest) throws IOException {
         String[] lines = manifest.split("\\r?\\n", -1);
@@ -78,6 +77,11 @@ final class SyncProtocol {
         return result;
     }
 
+    /** Server-controlled manifests cannot update the updater itself. */
+    static List<ModFile> parseServerManifest(String text) throws IOException {
+        return parseManifest(text).stream().filter(entry -> !SELF_MOD_ID.equals(entry.modId())).toList();
+    }
+
     static String manifest(List<ModFile> entries) {
         StringBuilder out = new StringBuilder(HEADER).append('\n');
         for (ModFile entry : entries) out.append(entry.line()).append('\n');
@@ -85,9 +89,13 @@ final class SyncProtocol {
     }
 
     static String sha256(Path path) throws IOException {
+        return hash(path, "SHA-256");
+    }
+
+    static String hash(Path path, String algorithm) throws IOException {
         MessageDigest digest;
         try {
-            digest = MessageDigest.getInstance("SHA-256");
+            digest = MessageDigest.getInstance(algorithm);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
@@ -103,6 +111,10 @@ final class SyncProtocol {
     }
 
     static boolean installedMatches(Path modsDir, List<ModFile> manifest) throws IOException {
+        return installedMatches(modsDir, manifest, Set.of());
+    }
+
+    static boolean installedMatches(Path modsDir, List<ModFile> manifest, Set<String> protectedIds) throws IOException {
         Map<String, Path> root = rootMods(modsDir);
         for (ModFile entry : manifest) {
             Path path = root.get(entry.modId());
@@ -114,6 +126,7 @@ final class SyncProtocol {
             Set<String> wanted = new HashSet<>();
             for (ModFile entry : manifest) wanted.add(entry.modId());
             for (ModFile entry : old) {
+                if (SELF_MOD_ID.equals(entry.modId()) || protectedIds.contains(entry.modId())) continue;
                 Path path = root.get(entry.modId());
                 if (!wanted.contains(entry.modId()) && path != null && matches(path, entry)) return false;
             }
@@ -161,18 +174,73 @@ final class SyncProtocol {
             try (var in = jar.getInputStream(metadata)) {
                 byte[] bytes = in.readNBytes(1024 * 1024 + 1);
                 if (bytes.length > 1024 * 1024) throw new IOException("Fabric metadata too large: " + path);
-                Matcher matcher = MOD_ID.matcher(new String(bytes, StandardCharsets.UTF_8));
-                if (!matcher.find()) throw new IOException("No mod ID in " + path);
-                return matcher.group(1);
+                return modId(new String(bytes, StandardCharsets.UTF_8));
             }
         }
     }
 
-    static void requireFabricJar(Path path) throws IOException {
-        try (JarFile jar = new JarFile(path.toFile())) {
-            if (jar.getJarEntry("fabric.mod.json") == null) {
-                throw new IOException("Not a Fabric mod JAR: " + path.getFileName());
+    /** Reads the top-level Fabric mod ID without mistaking nested metadata or text for the mod ID. */
+    private static String modId(String json) throws IOException {
+        int depth = 0;
+        String id = null;
+        for (int i = 0; i < json.length();) {
+            char c = json.charAt(i);
+            if (c == '"') {
+                StringToken token = jsonString(json, i);
+                i = token.end();
+                if (depth != 1 || !"id".equals(token.value())) continue;
+                int colon = skipSpace(json, i);
+                if (colon >= json.length() || json.charAt(colon) != ':') continue;
+                int start = skipSpace(json, colon + 1);
+                if (id != null || start >= json.length() || json.charAt(start) != '"') throw new IOException("Invalid top-level mod ID");
+                StringToken value = jsonString(json, start);
+                id = value.value();
+                i = value.end();
+            } else {
+                if (c == '{' || c == '[') depth++;
+                if (c == '}' || c == ']') depth--;
+                i++;
             }
         }
+        if (depth != 0 || !validModId(id)) throw new IOException("No valid top-level Fabric mod ID");
+        return id;
+    }
+
+    private record StringToken(String value, int end) {}
+
+    private static int skipSpace(String json, int at) {
+        while (at < json.length() && Character.isWhitespace(json.charAt(at))) at++;
+        return at;
+    }
+
+    private static StringToken jsonString(String json, int start) throws IOException {
+        StringBuilder value = new StringBuilder();
+        for (int i = start + 1; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (c == '"') return new StringToken(value.toString(), i + 1);
+            if (c != '\\') { value.append(c); continue; }
+            if (++i >= json.length()) break;
+            char escaped = json.charAt(i);
+            switch (escaped) {
+                case '"', '\\', '/' -> value.append(escaped);
+                case 'b' -> value.append('\b');
+                case 'f' -> value.append('\f');
+                case 'n' -> value.append('\n');
+                case 'r' -> value.append('\r');
+                case 't' -> value.append('\t');
+                case 'u' -> {
+                    if (i + 4 >= json.length()) throw new IOException("Invalid Unicode escape");
+                    try { value.append((char) Integer.parseInt(json.substring(i + 1, i + 5), 16)); }
+                    catch (NumberFormatException e) { throw new IOException("Invalid Unicode escape", e); }
+                    i += 4;
+                }
+                default -> throw new IOException("Invalid JSON string escape");
+            }
+        }
+        throw new IOException("Unterminated Fabric metadata string");
+    }
+
+    static void requireModId(Path path, ModFile entry) throws IOException {
+        if (!entry.modId().equals(readModId(path))) throw new IOException("Downloaded JAR has the wrong mod ID: " + entry.name());
     }
 }

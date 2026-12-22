@@ -30,6 +30,10 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
+tasks.named('jar', Jar) {
+    manifest.attributes('Main-Class': 'net.supersnetwork.direct_sync.DirectSyncCli')
+}
+
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(17)
     withSourcesJar()

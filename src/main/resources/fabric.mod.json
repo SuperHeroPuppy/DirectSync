@@ -3,7 +3,12 @@
   "id": "directsync",
   "version": "${version}",
   "name": "Direct Sync",
-  "description": "Checks and downloads server mods before login, then can restart and reconnect the client.",
+  "icon": "assets/directsync/icon.png",
+  "description": "Synchronizes required mods before login using public releases or approved server downloads.",
+  "contact": {
+    "homepage": "https://modrinth.com/project/direct-sync",
+    "sources": "https://github.com/SuperHeroPuppy/DirectSync"
+  },
   "authors": ["SupersNetwork"],
   "license": "MIT",
   "environment": "*",

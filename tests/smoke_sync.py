@@ -14,7 +14,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 JAVA = shutil.which("java")
 if JAVA is None:
     raise RuntimeError("Java is required to run the smoke test")
-JAR = ROOT / "build/libs/direct-sync-1.0.0.jar"
+VERSION = next(line.split("=", 1)[1] for line in (ROOT / "gradle.properties").read_text().splitlines()
+               if line.startswith("mod_version="))
+JAR = ROOT / f"build/libs/direct-sync-{VERSION}.jar"
 
 def fabric_jar(label, version="1"):
     out = io.BytesIO()
@@ -23,6 +25,7 @@ def fabric_jar(label, version="1"):
     return out.getvalue()
 
 state = {"first.jar": fabric_jar("first")}
+claimed_ids = {}
 corrupt = False
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -34,7 +37,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with zipfile.ZipFile(io.BytesIO(body)) as archive:
                     import json
                     mod_id = json.loads(archive.read("fabric.mod.json"))["id"]
-                lines.append(f"{name}\t{mod_id}\t{len(body)}\t{hashlib.sha256(body).hexdigest()}")
+                lines.append(f"{name}\t{claimed_ids.get(name, mod_id)}\t{len(body)}\t{hashlib.sha256(body).hexdigest()}")
             payload = ("\n".join(lines) + "\n").encode()
         elif request_path.startswith("/mods/") and request_path[6:] in state:
             payload = state[request_path[6:]]
@@ -60,7 +63,7 @@ def run(*args, expected=0):
     return result
 
 with tempfile.TemporaryDirectory() as tmp:
-    game = pathlib.Path(tmp)
+    game = pathlib.Path(tmp) / "Example ; Profile With Spaces"
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -74,10 +77,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not (game / "mods/.directsync-staging/first.jar").exists()
         assert not (game / "mods/client").exists()
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
-        helper = subprocess.Popen([str(JAVA), "-cp", str(JAR),
-            "net.supersnetwork.direct_sync.DirectSyncCli", "apply-after-exit",
+        helper_jar = game / "mods/.directsync-staging/helper.jar"
+        shutil.copyfile(JAR, helper_jar)
+        helper = subprocess.Popen([str(JAVA), "-jar", helper_jar.name, "apply-after-exit",
             "--pid", str(parent.pid), "--game-dir", str(game)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            cwd=helper_jar.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert not (game / "mods/.directsync-installed-manifest.txt").exists()
         parent.wait(timeout=5)
         output, error = helper.communicate(timeout=10)
@@ -125,20 +129,45 @@ with tempfile.TemporaryDirectory() as tmp:
             assert (relaunch_game / "mods/relaunch.jar").read_bytes() == state["relaunch.jar"]
             assert not (relaunch_game / "mods/.directsync-staging/manifest.txt").exists()
         state.clear()
-        state["Impaled 1.20.1.jar"] = fabric_jar("impaled")
+        state["Example Shared 1.20.1.jar"] = fabric_jar("example-shared")
         state["Mod (extra) [1]+fabric.jar"] = fabric_jar("extraname")
         run("sync", *opts)
         run("apply", "--game-dir", str(game))
         for name, body in state.items():
             assert (game / "mods" / name).read_bytes() == body
         state.clear()
-        state["direct-sync-1.0.0.jar"] = fabric_jar("directsync", "1.0.0")
-        (game / "mods/direct-sync-old.jar").write_bytes(fabric_jar("directsync", "0.9.0"))
+        state["direct-sync-untrusted.jar"] = fabric_jar("directsync", "1.0.0")
+        original_sync = fabric_jar("directsync", "0.9.0")
+        (game / "mods/direct-sync-old.jar").write_bytes(original_sync)
+        with (game / "mods/.directsync-installed-manifest.txt").open("a", encoding="utf-8") as manifest:
+            manifest.write(f"direct-sync-old.jar\tdirectsync\t{len(original_sync)}\t{hashlib.sha256(original_sync).hexdigest()}\n")
         run("sync", *opts)
         run("apply", "--game-dir", str(game))
-        assert not (game / "mods/direct-sync-old.jar").exists()
-        assert (game / "mods/direct-sync-1.0.0.jar").read_bytes() == state["direct-sync-1.0.0.jar"]
-        assert list((game / "mods/.directsync-backups").glob("*/root/direct-sync-old.jar"))
+        assert (game / "mods/direct-sync-old.jar").read_bytes() == original_sync
+        assert not (game / "mods/direct-sync-untrusted.jar").exists()
+        assert not list((game / "mods/.directsync-backups").glob("*/root/direct-sync-old.jar"))
+        claimed_ids["direct-sync-untrusted.jar"] = "spoofed"
+        result = run("sync", *opts, expected=1)
+        assert "wrong mod ID" in result.stderr
+        assert not (game / "mods/.directsync-staging/direct-sync-untrusted.jar").exists()
+        claimed_ids.clear()
+        state.clear()
+        state["blocked.jar"] = fabric_jar("blocked", "1")
+        run("sync", *opts)
+        run("apply", "--game-dir", str(game))
+        blocked = state["blocked.jar"]
+        config = game / "config"
+        config.mkdir(exist_ok=True)
+        (config / "directsync-client.properties").write_text("update-blacklist=blocked\n", encoding="utf-8")
+        state["blocked.jar"] = fabric_jar("blocked", "2")
+        result = run("sync", *opts, expected=1)
+        assert "Update blocked by client settings" in result.stderr
+        assert (game / "mods/blocked.jar").read_bytes() == blocked
+        state.clear()
+        run("sync", *opts)
+        run("apply", "--game-dir", str(game))
+        assert (game / "mods/blocked.jar").read_bytes() == blocked
+        (config / "directsync-client.properties").write_text("update-blacklist=\n", encoding="utf-8")
         state["third.jar"] = fabric_jar("third")
         corrupt = True
         result = run("sync", *opts, expected=1)
@@ -149,6 +178,6 @@ with tempfile.TemporaryDirectory() as tmp:
         result = run("sync", *opts, expected=1)
         assert "Invalid manifest line" in result.stderr
         assert not (game / "escape.jar").exists()
-        print("PASS: root sync, self update, apply after exit, stale backup, legacy migration, relaunch ordering, personal mods, spaced filenames, hash and path rejection")
+        print("PASS: root sync, server self-update rejection, apply after exit in semicolon profile, stale backup, legacy migration, relaunch ordering, personal mods, spaced filenames, hash and path rejection")
     finally:
         server.shutdown()

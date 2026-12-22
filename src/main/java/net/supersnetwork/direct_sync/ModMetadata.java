@@ -24,6 +24,11 @@ final class ModMetadata {
     private ModMetadata() {}
 
     static Info read(Path path) throws IOException {
+        if (!SyncProtocol.validName(path.getFileName().toString())) throw new IOException("Unsupported mod filename");
+        return readLocal(path);
+    }
+
+    static Info readLocal(Path path) throws IOException {
         try (JarFile jar = new JarFile(path.toFile())) {
             JsonObject json = metadata(jar);
             String filename = path.getFileName().toString();
@@ -32,7 +37,7 @@ final class ModMetadata {
             String version = field(json, "version", "unknown");
             String developer = developers(json);
             String icon = iconPath(json);
-            if (!SyncProtocol.validName(filename) || !id.matches("[a-z][a-z0-9_-]{1,63}")) {
+            if (!SyncProtocol.validModId(id)) {
                 throw new IOException("Invalid Fabric metadata in " + filename);
             }
             return new Info(filename, id, trim(name, 96), trim(version, 64), trim(developer, 128), icon);
