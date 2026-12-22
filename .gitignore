@@ -3,12 +3,24 @@
 /Fabric_1.20.1/
 /Fabric_1.21.1/
 /Fabric_26.3/
+/.a/
 
 .gradle/
 build/
+bin/
 out/
 run/
 runs/
+__pycache__/
+directsync.properties
+directsync-client.properties
+directsync-server-mods.txt
+directsync-excluded-mods.txt
+directsync-config-files.txt
+.directsync-staging/
+.directsync-backups/
+.directsync-quarantine/
+.directsync-installed-manifest.txt
 logs/
 *.log
 crash-reports/
